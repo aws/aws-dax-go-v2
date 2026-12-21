@@ -20,6 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"os"
 	"time"
 
 	"github.com/aws/aws-dax-go-v2/dax/internal/cbor"
@@ -516,6 +519,11 @@ func (client *SingleDaxClient) executeWithContext(ctx context.Context, op string
 
 	t, err := client.pool.getWithContext(ctx, client.isHighPriority(op), opt)
 	if err != nil {
+		// A node can be removed while we wait for a tube. No request has
+		// been sent, so the cluster can safely select another node.
+		if errors.Is(err, os.ErrClosed) {
+			return &net.OpError{Op: "acquire", Net: "tcp", Err: err}
+		}
 		return err
 	}
 	if err = client.pool.setDeadline(ctx, t); err != nil {
@@ -558,6 +566,14 @@ func (client *SingleDaxClient) executeWithContext(ctx context.Context, op string
 
 	if err != nil { // decode or network error - doesn't guarantee completely drained tube
 		client.pool.closeTube(t)
+		// A stale connection can return EOF instead of a TCP reset. Only
+		// retry reads here: a write may have committed before the peer closed.
+		switch op {
+		case OpGetItem, OpBatchGetItem, OpTransactGetItems, OpQuery, OpScan, opEndpoints:
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return &net.OpError{Op: "read", Net: "tcp", Err: err}
+			}
+		}
 		return err
 	}
 	if ex != nil { // user or server error

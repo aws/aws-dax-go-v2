@@ -16,16 +16,21 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net"
+	"os"
 	"reflect"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
+	"github.com/aws/aws-dax-go-v2/dax/internal/cbor"
 	daxTypes "github.com/aws/aws-dax-go-v2/dax/types"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
@@ -105,6 +110,90 @@ func testTaskExecutor(t *testing.T) { // disabled as test is time sensitive
 	}
 	if executor.numTasks() != 0 {
 		t.Errorf("expected 0, got %d", executor.numTasks())
+	}
+}
+
+// scriptedResponseConn accepts writes and supplies a sequence of DAX responses.
+type scriptedResponseConn struct {
+	net.Conn
+	responses io.Reader
+}
+
+func (c *scriptedResponseConn) Read(p []byte) (int, error)  { return c.responses.Read(p) }
+func (c *scriptedResponseConn) Write(p []byte) (int, error) { return len(p), nil }
+
+func TestClusterConnectionLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		failure error
+		retries int
+		op      string
+		recover bool
+	}{
+		{"stale connection", io.EOF, 1, opEndpoints, true},
+		{"truncated response", io.ErrUnexpectedEOF, 1, OpGetItem, true},
+		{"pool closed before write", os.ErrClosed, 1, OpUpdateItem, true},
+		{"write outcome unknown", io.EOF, 1, OpUpdateItem, false},
+		{"no retries", io.EOF, 0, opEndpoints, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			var dials atomic.Int32
+			dial := func(context.Context, string, string) (net.Conn, error) {
+				conn, peer := net.Pipe()
+				t.Cleanup(func() { peer.Close() })
+				// Empty error list followed by an empty list of endpoints.
+				var responses io.Reader = bytes.NewReader([]byte{0x80, 0x80})
+				if dials.Add(1) == 1 {
+					responses = io.MultiReader(responses, iotest.ErrReader(tc.failure))
+				}
+				return &scriptedResponseConn{Conn: conn, responses: responses}, nil
+			}
+			newNode := func() *SingleDaxClient {
+				node, err := newSingleClientWithOptions("127.0.0.1:8111", connConfig{}, "us-west-2",
+					&testCredentialProvider{}, 1, dial, nil, nil)
+				require.NoError(t, err)
+				t.Cleanup(func() { node.Close() })
+				return node
+			}
+			node := newNode()
+			cl, _ := newTestCluster([]string{"127.0.0.1:8111"})
+			defer cl.Close()
+			cl.routeManager.setRoutes([]DaxAPI{node})
+			cc := &ClusterDaxClient{cluster: cl}
+			opt := RequestOptions{}
+			opt.RetryMaxAttempts = tc.retries
+
+			// Leave one successful connection in the pool.
+			_, err := cc.endpoints(ctx, opt)
+			require.NoError(t, err)
+			require.Equal(t, int32(1), dials.Load())
+
+			calls := 0
+			err = cc.retry(ctx, tc.op, func(client DaxAPI, o RequestOptions) error {
+				calls++
+				if calls == 1 && tc.failure == os.ErrClosed {
+					// The route changed after selection but before checkout.
+					cl.routeManager.setRoutes([]DaxAPI{newNode()})
+					require.NoError(t, node.pool.Close())
+				}
+				// Use the same small payload to isolate the retry policy for each op.
+				return client.(*SingleDaxClient).executeWithRetries(ctx, tc.op, o, encodeEndpointsInput,
+					func(r *cbor.Reader) error {
+						_, err := decodeEndpointsOutput(r)
+						return err
+					})
+			}, opt)
+			if tc.recover {
+				require.NoError(t, err)
+				require.Equal(t, 2, calls)
+				require.Equal(t, int32(2), dials.Load())
+			} else {
+				require.Error(t, err)
+				require.Equal(t, 1, calls)
+				require.Equal(t, int32(1), dials.Load())
+			}
+		})
 	}
 }
 
