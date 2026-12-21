@@ -50,8 +50,9 @@ type tubePool struct {
 	session    session // protected by mutex
 	waiters    chan tube
 
-	pending int64 // 64 bit for pending gauge convenience
-	idle    int64 // 64 bit for idle gauge convenience
+	pendingMu sync.Mutex
+	pending   int64 // protected by pendingMu
+	idle      int64 // 64 bit for idle gauge convenience
 
 	connConfig connConfig
 
@@ -188,16 +189,20 @@ func (p *tubePool) getWithContext(ctx context.Context, highPriority bool, opt Re
 	}
 }
 
+// Publish updates in the same order as the counter changes. Otherwise a
+// delayed sample can overwrite a newer value after the last dial completes.
+func (p *tubePool) updatePending(delta int64) {
+	p.pendingMu.Lock()
+	defer p.pendingMu.Unlock()
+	p.pending += delta
+	gaugeInt64(context.Background(), p.daxSdkMetrics, daxConcurrentConnectionAttempts, p.pending)
+}
+
 // Allocates a new tube and optionally releases the gate.
 // If done channel isn't nil the new tube will be send there as opposed to idle tubes stack.
 func (p *tubePool) allocAndReleaseGate(session int64, done chan tube, releaseGate bool, opt RequestOptions) {
-	atomic.AddInt64(&p.pending, 1)
-	gaugeInt64(context.Background(), p.daxSdkMetrics, daxConcurrentConnectionAttempts, atomic.LoadInt64(&p.pending))
-
-	defer func() {
-		atomic.AddInt64(&p.pending, -1)
-		gaugeInt64(context.Background(), p.daxSdkMetrics, daxConcurrentConnectionAttempts, atomic.LoadInt64(&p.pending))
-	}()
+	p.updatePending(1)
+	defer p.updatePending(-1)
 
 	tube, err := p.alloc(session, opt)
 	if releaseGate {

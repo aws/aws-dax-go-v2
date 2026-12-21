@@ -17,6 +17,8 @@ package client
 
 import (
 	"context"
+	"slices"
+	"sync"
 	"testing"
 
 	"github.com/aws/smithy-go/metrics"
@@ -130,12 +132,15 @@ func (t *testMeter) Float64AsyncGauge(name string, _ metrics.Float64Callback, _ 
 }
 
 type testInstrument[N int64 | float64] struct {
+	mu        sync.Mutex
 	data      []N
 	callbacks []any
 	stopCh    chan bool
 }
 
 func (t *testInstrument[N]) Add(_ context.Context, n N, _ ...metrics.RecordMetricOption) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if len(t.data) == 0 {
 		t.data = append(t.data, n)
 	} else {
@@ -144,21 +149,33 @@ func (t *testInstrument[N]) Add(_ context.Context, n N, _ ...metrics.RecordMetri
 }
 
 func (t *testInstrument[N]) Sample(_ context.Context, n N, _ ...metrics.RecordMetricOption) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.data = []N{n}
 }
 
 func (t *testInstrument[N]) Record(_ context.Context, n N, _ ...metrics.RecordMetricOption) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	t.data = append(t.data, n)
 }
 
-func (testInstrument[_]) Stop() {}
+func (t *testInstrument[N]) snapshot() []N {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return slices.Clone(t.data)
+}
+
+func (*testInstrument[_]) Stop() {}
 
 func counter(om *daxSdkMetrics, name string) (metrics.Int64Counter, bool, int) {
 	c, ok := om.counters[name]
 	val := 0
 	if c != nil {
-		if i, iOk := c.(*testInstrument[int64]); iOk && len(i.data) > 0 {
-			val = int(i.data[len(i.data)-1])
+		if i, iOk := c.(*testInstrument[int64]); iOk {
+			if data := i.snapshot(); len(data) > 0 {
+				val = int(data[len(data)-1])
+			}
 		}
 	}
 	return c, ok, val
@@ -168,8 +185,10 @@ func gauge(om *daxSdkMetrics, name string) (metrics.Int64Gauge, bool, int) {
 	g, ok := om.gauges[name]
 	val := 0
 	if g != nil {
-		if i, iOk := g.(*testInstrument[int64]); iOk && len(i.data) > 0 {
-			val = int(i.data[0])
+		if i, iOk := g.(*testInstrument[int64]); iOk {
+			if data := i.snapshot(); len(data) > 0 {
+				val = int(data[0])
+			}
 		}
 	}
 	return g, ok, val
@@ -179,8 +198,8 @@ func histogram(om *daxSdkMetrics, name string) (metrics.Int64Histogram, bool, in
 	h, ok := om.histograms[name]
 	val := 0
 	if h != nil {
-		if i, iOk := h.(*testInstrument[int64]); iOk && len(i.data) > 0 {
-			val = len(i.data)
+		if i, iOk := h.(*testInstrument[int64]); iOk {
+			val = len(i.snapshot())
 		}
 	}
 	return h, ok, val

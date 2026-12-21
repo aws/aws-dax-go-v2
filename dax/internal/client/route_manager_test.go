@@ -24,6 +24,7 @@ import (
 
 	"github.com/aws/aws-dax-go-v2/dax/utils"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/stretchr/testify/require"
 )
 
 type mockDaxAPI struct {
@@ -80,7 +81,7 @@ func Test_disabledRouteManager(t *testing.T) {
 
 	rm := newRouteManager(false, time.Second, nil, utils.LogOff, om)
 	defer rm.close()
-	if rm.isEnabled {
+	if rm.isEnabled.Load() {
 		t.Errorf("Expected route manager to be disabled")
 	}
 
@@ -233,7 +234,7 @@ func Test_removeRouteFailOpen(t *testing.T) {
 
 	rm.removeRoute("dummy.1:9111", daxAPI1, dummyHostClientMap)
 	rm.removeRoute("dummy.2:9111", daxAPI2, dummyHostClientMap)
-	if rm.isEnabled {
+	if rm.isEnabled.Load() {
 		t.Errorf("Fail Open didn't work as expected")
 	}
 
@@ -253,20 +254,17 @@ func Test_verifyAndDisable(t *testing.T) {
 	rm.disableDuration = 100 * time.Millisecond
 	rm.failOpenTimeList = []time.Time{time.Now(), time.Now(), time.Now()}
 	rm.verifyAndDisable(time.Now())
-	if rm.isEnabled {
+	if rm.isEnabled.Load() {
 		t.Errorf("Expected isRouteManagerEnabled false but got true")
 	}
 
-	// this part tests the timer function
-	time.Sleep(105 * time.Millisecond)
-	if !rm.isEnabled {
-		t.Errorf("Fail Open Callback didn't re-open the routeManager")
-	}
+	require.Eventually(t, rm.isEnabled.Load, time.Second, time.Millisecond,
+		"Fail Open Callback didn't re-open the routeManager")
 
 	rm.failOpenTimeList = []time.Time{time.Now(), time.Now().Add(-5 * time.Second), time.Now().Add(-5 * time.Second)}
 	curTime := time.Now()
 	rm.verifyAndDisable(curTime)
-	if !rm.isEnabled {
+	if !rm.isEnabled.Load() {
 		t.Errorf("Fail Open are not continuous so, it shouldn't disable routeManager")
 	}
 }
@@ -300,7 +298,7 @@ func Test_stopTimer(t *testing.T) {
 
 	rm := newRouteManager(true, time.Second, nil, utils.LogOff, om)
 	defer rm.close()
-	timer := time.AfterFunc(rm.disableDuration, func() { rm.isEnabled = true })
+	timer := time.AfterFunc(rm.disableDuration, func() { rm.isEnabled.Store(true) })
 	rm.timer = timer
 	rm.stopTimer()
 	if rm.timer != nil {
@@ -315,45 +313,35 @@ func Test_daxConnectionsIdle(t *testing.T) {
 	tmp := &testMeterProvider{}
 	om, _ := buildDaxSdkMetrics(tmp)
 
+	started := make(chan struct{}, 20)
+	ctx, release := context.WithCancel(context.Background())
+	defer release()
 	tp := newTubePoolWithOptions(
 		"test",
 		tubePoolOptions{
 			maxConcurrentConnAttempts: 20,
-			dialContext: func(ctx context.Context, network string, address string) (net.Conn, error) {
-				<-time.After(time.Second)
+			dialContext: func(context.Context, string, string) (net.Conn, error) {
+				started <- struct{}{}
+				<-ctx.Done()
 				return nil, os.ErrClosed
 			},
 		},
 		connConfig{},
 		om,
 	)
+	defer tp.Close()
 
-	for range 10 {
-		go func() {
-			tp.get()
-		}()
+	for _, want := range []int{10, 20} {
+		for range 10 {
+			go tp.get()
+		}
+		require.Eventually(t, func() bool { return len(started) == want }, time.Second, time.Millisecond)
+		expectGauges(t, om, map[string]int{daxConcurrentConnectionAttempts: want})
 	}
 
-	<-time.After(time.Millisecond * 10)
-
-	expectGauges(t, om, map[string]int{
-		daxConcurrentConnectionAttempts: 10,
-	})
-
-	for range 10 {
-		go func() {
-			tp.get()
-		}()
-	}
-	<-time.After(time.Millisecond * 10)
-
-	expectGauges(t, om, map[string]int{
-		daxConcurrentConnectionAttempts: 20,
-	})
-
-	<-time.After(time.Second)
-
-	expectGauges(t, om, map[string]int{
-		daxConcurrentConnectionAttempts: 0,
-	})
+	release()
+	require.Eventually(t, func() bool {
+		_, ok, attempts := gauge(om, daxConcurrentConnectionAttempts)
+		return ok && attempts == 0
+	}, time.Second, time.Millisecond)
 }
