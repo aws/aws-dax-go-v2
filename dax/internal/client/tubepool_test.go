@@ -342,19 +342,18 @@ func TestTubePoolError(t *testing.T) {
 	tmp := &testMeterProvider{}
 	sdkMetrics, _ := buildDaxSdkMetrics(tmp)
 
-	pool := newTubePoolWithOptions(endpoint, tubePoolOptions{10, time.Second * 1, defaultDialer.DialContext}, connConfigData, sdkMetrics)
-
-	go func() {
-		time.After(time.Millisecond * 20)
-		expectGauges(t, sdkMetrics, map[string]int{
-			daxConcurrentConnectionAttempts: 1,
-		})
-	}()
+	var attempts atomic.Int64
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		_, _, n := gauge(sdkMetrics, daxConcurrentConnectionAttempts)
+		attempts.Store(int64(n))
+		return defaultDialer.DialContext(ctx, network, address)
+	}
+	pool := newTubePoolWithOptions(endpoint, tubePoolOptions{10, time.Second, dial}, connConfigData, sdkMetrics)
+	defer pool.Close()
 
 	_, err := pool.get()
-	if err == nil || !strings.Contains(err.Error(), "connection refused") {
-		t.Errorf("expected 'dial tcp :8184: connection refused', actual '%v'\n", err)
-	}
+	require.ErrorContains(t, err, "connection refused")
+	require.Equal(t, int64(1), attempts.Load())
 }
 
 func TestTubePoolErrorWithCustomDialContext(t *testing.T) {
