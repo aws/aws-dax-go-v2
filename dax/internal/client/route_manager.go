@@ -19,6 +19,7 @@ import (
 	"context"
 	"math"
 	"math/rand"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-dax-go-v2/dax/utils"
@@ -29,7 +30,7 @@ const failOpenThreshold = 3
 
 type routeManager struct {
 	routes                 []DaxAPI
-	isEnabled              bool
+	isEnabled              atomic.Bool   // the re-enable timer runs outside the cluster lock
 	failOpenTimeList       []time.Time   // recent times when fail open was enabled
 	multipleFailOpenWindow time.Duration // if we see multiple fail open events within this window, we will disable route manager.
 	disableDuration        time.Duration // disable route manager for this duration after multiple fail open in a row
@@ -46,9 +47,8 @@ func newRouteManager(
 	logLevel utils.LogLevelType,
 	daxSdkMetrics *daxSdkMetrics,
 ) *routeManager {
-	return &routeManager{
+	rm := &routeManager{
 		routes:                 make([]DaxAPI, 0),
-		isEnabled:              isEnabled,
 		failOpenTimeList:       make([]time.Time, 0),
 		multipleFailOpenWindow: time.Duration(math.Ceil(failOpenThreshold/2.0)) * healthCheckDuration,
 		disableDuration:        10 * time.Minute, // Disable route manager after multiple fail open in a row
@@ -56,6 +56,8 @@ func newRouteManager(
 		logLevel:               logLevel,
 		daxSdkMetrics:          daxSdkMetrics,
 	}
+	rm.isEnabled.Store(isEnabled)
+	return rm
 }
 
 func (r *routeManager) debugLog(logString string, args ...interface{}) {
@@ -86,7 +88,7 @@ func (r *routeManager) getRoute(prev DaxAPI) DaxAPI {
 }
 
 func (r *routeManager) addRoute(endpoint string, route DaxAPI) {
-	if !r.isEnabled {
+	if !r.isEnabled.Load() {
 		return
 	}
 	for _, curRoute := range r.routes {
@@ -102,7 +104,7 @@ func (r *routeManager) addRoute(endpoint string, route DaxAPI) {
 }
 
 func (r *routeManager) removeRoute(endpoint string, route DaxAPI, allClients map[hostPort]clientAndConfig) {
-	if !r.isEnabled {
+	if !r.isEnabled.Load() {
 		return
 	}
 
@@ -150,10 +152,10 @@ func (r *routeManager) verifyAndDisable(failOpenTime time.Time) {
 
 	r.stopTimer()
 
-	r.isEnabled = false
+	r.isEnabled.Store(false)
 
 	r.timer = time.AfterFunc(r.disableDuration, func() {
-		r.isEnabled = true
+		r.isEnabled.Store(true)
 	})
 }
 
