@@ -283,6 +283,13 @@ func (r *Reader) ReadString() (string, error) {
 	} else if value == 0 {
 		return "", nil
 	}
+	if n := int(value); n <= r.br.Buffered() {
+		// Copy into the string before Discard invalidates the peeked bytes.
+		data, _ := r.br.Peek(n)
+		s := string(data)
+		_, _ = r.br.Discard(n)
+		return s, nil
+	}
 	b := make([]byte, value)
 	_, err = io.ReadFull(r.br, b)
 	if err != nil {
