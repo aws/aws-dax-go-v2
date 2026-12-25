@@ -16,10 +16,12 @@
 package cbor
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"math/big"
@@ -155,6 +157,53 @@ func TestCborString(t *testing.T) {
 		} else if !reflect.DeepEqual(s, v) {
 			t.Errorf("ReadString(%v) got = %v", s, v)
 		}
+	}
+}
+
+func TestReadStringBufferReuse(t *testing.T) {
+	// The first string fills the buffer exactly. Reading the next one refills it.
+	input := "\x6f123456789abcdef\x71abcdefghijklmnopq\x63xy"
+	r := NewReader(bufio.NewReaderSize(strings.NewReader(input), 16))
+	first, err := r.ReadString()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := r.ReadString(); err != nil || got != "abcdefghijklmnopq" {
+		t.Fatalf("second string = %q, %v", got, err)
+	}
+	if first != "123456789abcdef" {
+		t.Fatalf("first string after refill = %q", first)
+	}
+	if got, err := r.ReadString(); got != "" || err != io.ErrUnexpectedEOF {
+		t.Fatalf("truncated string = %q, %v", got, err)
+	}
+}
+
+func BenchmarkReadString(b *testing.B) {
+	for _, size := range []int{16, 256, defaultBufSize + 1} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			var buf bytes.Buffer
+			w := NewWriter(&buf)
+			defer w.Close()
+			if err := w.WriteString(strings.Repeat("a", size)); err != nil {
+				b.Fatal(err)
+			}
+			if err := w.Flush(); err != nil {
+				b.Fatal(err)
+			}
+			src := bytes.NewReader(buf.Bytes())
+			br := bufio.NewReaderSize(src, defaultBufSize)
+			r := NewReader(br)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				src.Reset(buf.Bytes())
+				br.Reset(src)
+				if got, err := r.ReadString(); err != nil || len(got) != size {
+					b.Fatalf("length = %d, err = %v", len(got), err)
+				}
+			}
+		})
 	}
 }
 
